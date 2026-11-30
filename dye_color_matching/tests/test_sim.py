@@ -840,3 +840,31 @@ def test_relay_ctl_sim_and_hybrid_hal():
     hal.valve("XV-102", True); assert b2.reg[0x20][relay_ctl.OLATB] == 0b010 and hal.p.valves["XV-102"].coil
     hal.valve("XV-102", False); assert b2.reg[0x20][relay_ctl.OLATB] == 0
     assert hal.read_ph() > 0                                   # 나머지는 시뮬레이션으로 위임
+
+
+def test_io_ctl_console_drives_io_node():
+    """운전 콘솔: in-process Bus 로 I/O 노드를 직접 다룬다 — arm → enable → valve → dose → wait → safe."""
+    from cmysim.io_ctl import Console, fmt_status
+    from cmysim.nodes import Bus, IONode, SimPlant, SimHAL
+    from cmysim.config import rig_prominent_feeder
+    cfg = rig_prominent_feeder("pulse"); cfg.dac.calibrated = True
+    plant = SimPlant(cfg); bus = Bus(); node = IONode(cfg, SimHAL(plant), bus)
+    clock = {"t": 0.0}
+    def tick():
+        for _ in range(5):
+            clock["t"] += cfg.dt; node.tick(clock["t"]); plant.step(cfg.dt)
+    con = Console(bus, heartbeat=False, tick=tick, out=lambda *a: None)
+    out = []
+    con.out = lambda s: out.append(str(s))
+    assert con.do("status") and "mode=SAFE" in out[-1]
+    assert con.do("prime P-101 20 150")
+    t = con.tele(); assert t["mode"] == "RUN" and t["run_enable"] and t["valves"]["XV-101"] and t["pumps"]["P-101"]["dosing"]
+    for _ in range(200):
+        if not con.tele()["pumps"]["P-101"]["dosing"]: break
+        tick()
+    assert not con.tele()["pumps"]["P-101"]["dosing"] and abs(con.tele()["pumps"]["P-101"]["strokes"] - 20) <= 1
+    assert con.do("valve XV-101 close") and not con.tele()["valves"]["XV-101"]
+    assert con.do("safe") and con.tele()["mode"] == "SAFE"
+    assert con.do("valve XV-101 open") and not con.tele()["valves"]["XV-101"]       # SAFE 에서는 거부
+    assert con.do("q") is False
+    assert "P-101" in fmt_status(con.tele())
